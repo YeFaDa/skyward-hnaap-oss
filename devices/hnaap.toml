@@ -1,0 +1,149 @@
+# Skyward Recovery — 荣耀 WIN (AAP-AN00 / 原厂代号 HNAAP)
+#
+# Platform: SM8850 "canoe", Android 16 / SDK 36, MagicOS 10.0
+# Kernel in boot (GKI 6.12.38), recovery 64 MiB ramdisk-only,
+# vendor_boot carries DTB + vendor ramdisk / modules / bootconfig.
+#
+# Facts below come from work/honor/ dumps, work/twrp/stock-analysis.md and
+# the stock partitions extracted under work/skyward-port/stock-full/.
+
+[device]
+codename = "AAP-AN00"
+brand = "HONOR"
+model = "荣耀 WIN"
+ab = true
+soc = { hans = "第五代骁龙®8至尊版移动平台", hant = "Snapdragon® 8 Elite Gen 5 行動平台", en = "Snapdragon® 8 Elite Gen 5 Mobile Platform" }
+# Read dynamically from product_h/etc/prop/local.prop (e.g. "AAP-LGRP1-CHN 10.0.0.175")
+# combined with system/magic/base/prop/local.prop ("MagicOS_10.0.0") -> "MagicOS 10.0.0.175".
+os_version_prop = "ro.comp.hl.product_base_version"
+# Honor's build.prop declares en-US even on the Chinese product; the stock
+# recovery defaults to zh-Hans-CN. Android's recovery request still wins
+# when it carries --locale=...
+default_locale = "zh-Hans-CN"
+
+[display]
+# wm size / wm density / dumpsys display (TopLeft/TopRight roundedCorners=140).
+width = 1272
+height = 2800
+density = 560
+diagonal = 6.83
+corner_radius = 140
+
+[modules]
+# vendor_dlkm and vendor_boot both carry the Honor modules; stock recovery's
+# first-stage init already loads modules.load.recovery (msm_drm, thp,
+# spi-msm-geni, ufs-honor, USB, ...), so these are only a safety net.
+# Already-loaded modules are treated as loaded (EEXIST).
+sources = ["vendor_boot", "vendor_dlkm", "vendor", "system_dlkm"]
+load = ["spi-msm-geni", "thp"]
+
+# Touch: Honor THP (thp.ko + /odm/etc/firmware/ts + aptouch_daemon).
+# aptouch_daemon.rc is in the stock vendor ramdisk and started by the stock
+# recovery init; no extra sysfs write is known to be needed (unlike Xiaomi's
+# touch layer). If touch is dead, check that stock init ran aptouch and that
+# /odm is mounted, then add an [[service]] for /vendor/bin/aptouch_daemon.
+
+[firmware]
+# modem holds the main firmware images; the phone's fstab mounts it at
+# /vendor/firmware_mnt and Skyward also shows it at /firmware.
+# NOTE: vendor fstab has TWO modem entries (vfat first, erofs second) and
+# the phone's modem is erofs; patched fstab::mount to try every entry
+# (patches/02-fstab-try-all-entries.patch).
+partition = "modem"
+
+[partitions]
+# The phone's own fstab mounts persist at /mnt/vendor/persist.
+mounted = ["persist"]
+
+# Honor's AIDL KeyMint chain (onekeymint-service-qti + gatekeeper-rust)
+# needs vendor.gatekeeper.is_security_level_spu=0 at runtime, as its stock
+# recovery glue sets it. Skyward reads vendor build.prop into its script
+# model but does not set live properties, so set it with Skyward's own
+# resetprop command (symlinked into /system/bin by skyward-pack).
+[[service]]
+path = "/system/bin/resetprop"
+args = ["vendor.gatekeeper.is_security_level_spu", "0"]
+oneshot = true
+
+# Skyward's automatic key-service discovery starts qseecomd, hlosminkdaemon,
+# onekeymint, gatekeeper and boot-service, but not teecd. Honor's stock
+# recovery chain also runs teecd; keep it up as well. (minkipcbinder is a
+# lazy AIDL service and not linked by onekeymint; add it only if keymint
+# fails without it.)
+[[service]]
+path = "/vendor/bin/teecd"
+args = ["-h"]
+user = "root"
+groups = ["root", "readproc"]
+
+# Hand the CPU clusters from the boot-time performance governor to WALT and
+# let idle CPUs power down, avoiding gradual heating while sitting in recovery.
+[[service]]
+path = "/vendor/bin/sh"
+args = ["/vendor/bin/init.kernel.post_boot.sh"]
+libraries = ["/system/lib64", "/vendor/lib64"]
+oneshot = true
+user = "root"
+groups = ["root", "system", "wakelock", "graphics"]
+
+# Candidate extra libraries if the vendor key programs cannot find theirs in
+# the stock recovery's library folder:
+# [libraries]
+# paths = ["/vendor/lib64/hw/libqtigatekeeper.so"]
+
+# qcom-hv-haptics (qcom,hv-haptics on PMIH010X). OrangeFox's recovery drives
+# this motor through the force-feedback FF_CONSTANT effect with gain full
+# and level 0x5fff; its sampled custom-waveform path leaves the motor still.
+# The strengths span that partial drive to the full one.
+[haptics]
+resonance = "/sys/class/qcom-haptics/lra_frequency_hz"
+constant = true
+strength = { lightest = 0.5, strongest = 1.0 }
+
+# WLAN: qca_cld3_peach_v2 (confirmed via live lsmod on AAP-AN00).
+# cfg80211 depends on rfkill from system_dlkm; WCNSS_qcom_cfg.ini lives under
+# /vendor/etc/wifi/peach_v2/ and wlan_mac.bin is optional (absent on this unit).
+[wlan]
+modules = ["rfkill", "qca_cld3_peach_v2"]
+writes = [{ path = "/sys/kernel/cnss/fs_ready", value = "1" }]
+firmware = [
+    { name = "wlan/qca_cld/peach_v2/WCNSS_qcom_cfg.ini", path = "/vendor/etc/wifi/peach_v2/WCNSS_qcom_cfg.ini" },
+    { name = "wlan/qca_cld/peach_v2/wlan_mac.bin", path = "/mnt/vendor/persist/peach_v2/wlan_mac.bin", optional = true },
+]
+interface = "wlan0"
+supplicant = "/vendor/bin/hw/wpa_supplicant"
+libraries = ["/system/lib64", "/vendor/lib64"]
+service = "android.hardware.wifi.supplicant.ISupplicant/default"
+probe = "http://connect.rom.miui.com/generate_204"
+
+# Backup/wipes (verified against /dev/block/by-name and /data/vendor* on AAP-AN00).
+[backup]
+efs = ["modemst1", "modemst2", "fsg", "fsc", "persist"]
+data_skipped = [
+    "vendor/tzstorage",
+    "vendor/qtee",
+    "vendor/sec_storage_data",
+    "vendor/sec_storage_data_users",
+    "vendor_de/*/fpdata",
+    "vendor_de/*/facedata",
+]
+
+[wipe]
+logs = [
+    "/data/log",
+    "/data/vendor/log",
+    "/data/vendor/ramdump",
+    "/data/vendor/ssrdump",
+    "/data/vendor/tombstones",
+]
+# Honor's /vendor/etc/fstab.qcom does not call /data formattable, but its
+# stock factory_reset discards and zeroes the partition the same way and the
+# system makes it afresh on the next start. Let Skyward's reset do the same.
+data_rebuilt = true
+
+# The stock build Skyward is built on. Omit for local builds using
+# --stock; add when an HTTPS full-package URL + recovery SHA-256 are known:
+# [stock]
+# version = "10.0.0.175(C00E170R401P1)"
+# package = "https://.../<name>.zip"
+# recovery = "6f8923f0a14daa9e0b666e7a3e320e17ae543727028b9b45a921c5d2a50a319c"

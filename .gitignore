@@ -1,0 +1,6 @@
+*.img
+*.lz4
+*.cpio
+*.ttf
+target/
+skyward/

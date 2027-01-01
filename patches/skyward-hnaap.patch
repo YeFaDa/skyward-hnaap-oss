@@ -1,0 +1,1827 @@
+diff --git a/crates/skyward-block/src/fstab.rs b/crates/skyward-block/src/fstab.rs
+index f75cbad..665e2b1 100644
+--- a/crates/skyward-block/src/fstab.rs
++++ b/crates/skyward-block/src/fstab.rs
+@@ -1,7 +1,7 @@
+ //! The table a phone keeps of its own filesystems: where each one is, what
+ //! it holds, and how it is encrypted.
+ 
+-use anyhow::{Context, Result};
++use anyhow::{Context, Result, ensure};
+ use std::path::{Path, PathBuf};
+ 
+ /// Where the phone's own partitions keep the table.
+@@ -101,17 +101,35 @@ pub fn device(entry: &Entry) -> Result<String> {
+ }
+ 
+ /// Mount the partition `name` where and as the phone's own table mounts
+-/// it, and say where. Whatever shows there already, as what an earlier run
+-/// of the recovery service mounted does, is taken as it is.
++/// it, and say where. A table may name several entries for one partition
++/// (for example modem as vfat and then erofs); every entry is tried in
++/// order until one mounts. Whatever shows there already, as what an earlier
++/// run of the recovery service mounted does, is taken as it is.
+ pub fn mount(name: &str) -> Result<PathBuf> {
+-    let entry = partition(name)?.with_context(|| format!("the phone's own table does not mount {name}"))?;
+-    let at = PathBuf::from(&entry.mount_point);
+-    if crate::mount::is_mount_point(&at)? {
+-        return Ok(at);
++    let entries: Vec<Entry> = table()?.into_iter().filter(|e| names(e, name)).collect();
++    ensure!(!entries.is_empty(), "the phone's own table does not mount {name}");
++    let mut last_error = None;
++    for entry in entries {
++        let at = PathBuf::from(&entry.mount_point);
++        if crate::mount::is_mount_point(&at)? {
++            return Ok(at);
++        }
++        std::fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
++        // EROFS on this kernel rejects the SELinux context= mount option
++        // with EINVAL; permissive recovery labels are not needed there.
++        let options: Vec<String> = match entry.filesystem.as_str() {
++            "erofs" => entry.options.iter().filter(|o| !o.starts_with("context=")).cloned().collect(),
++            _ => entry.options.clone(),
++        };
++        match device(&entry).and_then(|dev| {
++            crate::mount::mount(Path::new(&dev), &at, &entry.filesystem, &options)
++                .with_context(|| format!("mount {name} as {}", entry.filesystem))
++        }) {
++            Ok(()) => return Ok(at),
++            Err(e) => last_error = Some(e),
++        }
+     }
+-    std::fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
+-    crate::mount::mount(Path::new(&device(&entry)?), &at, &entry.filesystem, &entry.options)?;
+-    Ok(at)
++    Err(last_error.expect("at least one entry was tried"))
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/skyward-config/src/lib.rs b/crates/skyward-config/src/lib.rs
+index 34f62d0..a1ae436 100644
+--- a/crates/skyward-config/src/lib.rs
++++ b/crates/skyward-config/src/lib.rs
+@@ -208,6 +208,11 @@ pub struct Wipe {
+     /// records, the folders staying.
+     #[serde(default)]
+     pub logs: Vec<String>,
++    /// Whether the system makes a discarded data partition afresh as it
++    /// next starts, even though the phone's table does not call it
++    /// formattable: the phone's own recovery erases it the same way.
++    #[serde(default)]
++    pub data_rebuilt: bool,
+ }
+ 
+ /// The data partition, which the folders erasing takes in are in.
+@@ -241,6 +246,11 @@ pub struct Haptics {
+     /// magnitude between none and the full one it is given.
+     #[serde(default)]
+     pub scale_samples: bool,
++    /// Whether clicks and the screen-off ticks play as a constant force for
++    /// a fixed time instead of through made samples, on phones whose driver
++    /// drives the motor through its constant-force effect alone.
++    #[serde(default)]
++    pub constant: bool,
+ }
+ 
+ /// How strongly the click plays, each as a share of the most its waveform
+@@ -306,6 +316,10 @@ pub struct Device {
+     /// System property that carries the vendor OS version.
+     #[serde(default = "default_os_version_prop")]
+     pub os_version_prop: String,
++    /// Language used when the recovery request carries no locale and the
++    /// installed build's locale is not the one the user speaks.
++    #[serde(default)]
++    pub default_locale: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, Default, Deserialize)]
+diff --git a/crates/skyward-crypto/src/keymint.rs b/crates/skyward-crypto/src/keymint.rs
+index 95d6d7f..310c4a9 100644
+--- a/crates/skyward-crypto/src/keymint.rs
++++ b/crates/skyward-crypto/src/keymint.rs
+@@ -179,7 +179,7 @@ impl<'a> KeyMint<'a> {
+     /// and the number or length that came with it.
+     pub fn authorizations(&self, key_blob: &[u8], app_id: &[u8]) -> Result<Vec<(i32, i64)>> {
+         let mut call = Parcel::call(DEVICE);
+-        call.blob(key_blob);
++        call.blob(crate::keystore::without_hardware_marker(key_blob));
+         call.blob(app_id);
+         call.blob(&[]);
+         let reply = self.device.transact(GET_KEY_CHARACTERISTICS, &call).context("ask what the key may be used for")?;
+@@ -257,7 +257,7 @@ impl<'a> KeyMint<'a> {
+     fn begin(&self, key_blob: &[u8], app_id: &[u8], nonce: &[u8], note: Option<&Token>) -> Result<Handle<'a>> {
+         let mut call = Parcel::call(DEVICE);
+         call.i32(PURPOSE_DECRYPT);
+-        call.blob(key_blob);
++        call.blob(crate::keystore::without_hardware_marker(key_blob));
+         Self::gcm_params(&mut call, app_id, nonce);
+         // A key guarded by the screen lock takes the note the secure world
+         // wrote when the user answered it; one that is not guarded takes
+@@ -290,7 +290,7 @@ impl<'a> KeyMint<'a> {
+     /// it, or the service cannot tell it is the right key.
+     fn upgrade(&self, key_blob: &[u8], params: impl FnOnce(&mut Parcel)) -> Result<Vec<u8>> {
+         let mut call = Parcel::call(DEVICE);
+-        call.blob(key_blob);
++        call.blob(crate::keystore::without_hardware_marker(key_blob));
+         params(&mut call);
+         let reply = self.device.transact(UPGRADE_KEY, &call).context("renew the key")?;
+         let mut read = reply.read();
+diff --git a/crates/skyward-crypto/src/keystore.rs b/crates/skyward-crypto/src/keystore.rs
+index 257934d..54b61e2 100644
+--- a/crates/skyward-crypto/src/keystore.rs
++++ b/crates/skyward-crypto/src/keystore.rs
+@@ -25,6 +25,16 @@ const FN_KEY_BLOB: &str = "keymaster_key_blob";
+ const FN_SECDISCARDABLE: &str = "secdiscardable";
+ const FN_STRETCHING: &str = "stretching";
+ 
++/// What keystore2's km_compat puts in front of a key blob the secure world
++/// holds itself, before storing it where vold keeps such keys.
++pub const HARDWARE_BLOB_PREFIX: &[u8] = b"pKMblob\0";
++
++/// `blob` without the eight-byte marker keystore2 writes in front of a
++/// hardware key blob, so the key service takes it itself.
++pub fn without_hardware_marker(blob: &[u8]) -> &[u8] {
++    blob.strip_prefix(HARDWARE_BLOB_PREFIX).unwrap_or(blob)
++}
++
+ /// SHA-512 of `data` behind a fixed prefix.
+ pub fn hash_with_prefix(prefix: &[u8], data: &[u8]) -> Vec<u8> {
+     let mut padded = prefix.to_vec();
+@@ -233,6 +243,13 @@ mod tests {
+         assert!(refusal(&dir).contains("layout 2"), "{}", refusal(&dir));
+     }
+ 
++    #[test]
++    fn a_hardware_key_blob_loses_keystore2s_marker_and_nothing_else() {
++        assert_eq!(without_hardware_marker(b"pKMblob\0raw blob"), b"raw blob");
++        assert_eq!(without_hardware_marker(b"raw blob"), b"raw blob");
++        assert_eq!(without_hardware_marker(b"pKMblob\x01software"), b"pKMblob\x01software", "the software marker is another kind of key");
++    }
++
+     #[test]
+     fn a_directory_without_a_secdiscardable_blob_binds_to_nothing_extra() {
+         let dir = tempdir("no-secdiscardable");
+diff --git a/crates/skyward-info/src/lib.rs b/crates/skyward-info/src/lib.rs
+index d6ef6a7..241003f 100644
+--- a/crates/skyward-info/src/lib.rs
++++ b/crates/skyward-info/src/lib.rs
+@@ -319,7 +319,7 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
+         ram_kib: Some(mem_total(&read("/proc/meminfo")?)?),
+         panel: (d.width > 0 && d.height > 0).then_some((d.width, d.height)),
+         screen: d.diagonal,
+-        os_version: system.get(&cfg.device.os_version_prop),
++        os_version: os_version(&system, &cfg.device.os_version_prop),
+         android: system.get("ro.build.version.release"),
+         locale: system.get("ro.product.locale"),
+         time_zone: system.get(TIME_ZONE).filter(|zone| !zone.is_empty()),
+@@ -437,8 +437,9 @@ pub fn installed_props(slot: Slot) -> Result<HashMap<String, String>> {
+     let mut props: HashMap<String, String> = skyward_sys::props(BOOT_PROPS).into_iter().collect();
+     for m in &parts {
+         let files: &[&str] = match base(m).as_str() {
+-            "system" => &["system/build.prop"],
++            "system" => &["system/build.prop", "system/magic/base/prop/local.prop"],
+             "vendor" => &["default.prop", "build.prop"],
++            "product_h" => &["etc/build.prop", "etc/prop/local.prop"],
+             _ => &["etc/build.prop"],
+         };
+         for f in files {
+@@ -455,6 +456,26 @@ pub fn installed_props(slot: Slot) -> Result<HashMap<String, String>> {
+     Ok(props)
+ }
+ 
++fn os_version(system: &SystemProps, prop_name: &str) -> Option<String> {
++    let raw = system.get(prop_name)?;
++    Some(format_os_version(&raw, system.get("ro.build.version.magic").as_deref()))
++}
++
++/// Format the vendor OS version for display. On Honor, `ro.build.version.magic`
++/// names the OS (e.g. `MagicOS_10.0.0`) while `ro.comp.hl.product_base_version`
++/// carries `<model-region> <version>` (e.g. `AAP-LGRP1-CHN 10.0.0.175`);
++/// combine the OS name with the base version dynamically.
++fn format_os_version(raw: &str, magic: Option<&str>) -> String {
++    if let Some(magic) = magic
++        && let Some(os_name) = magic.split('_').next().filter(|s| !s.is_empty())
++        && let Some((_, ver)) = raw.rsplit_once(' ')
++        && ver.chars().next().is_some_and(|c| c.is_ascii_digit())
++    {
++        return format!("{os_name} {ver}");
++    }
++    raw.to_string()
++}
++
+ fn read(path: impl AsRef<Path>) -> Result<String> {
+     let p = path.as_ref();
+     Ok(fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?.trim().to_string())
+@@ -619,7 +640,7 @@ fn online(dir: &Path) -> Result<bool> {
+ fn said_online(read: std::io::Result<String>) -> std::io::Result<bool> {
+     match read {
+         Ok(s) => Ok(s.trim() == "1"),
+-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::WouldBlock) => Ok(false),
++        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(false),
+         Err(e) => Err(e),
+     }
+ }
+@@ -790,7 +811,14 @@ mod tests {
+         assert!(said_online(Ok("1\n".into())).unwrap());
+         assert!(!said_online(Ok("0\n".into())).unwrap());
+         assert!(!said_online(Err(Error::from(ErrorKind::WouldBlock))).unwrap(), "Qualcomm's USB-C connector early in a boot");
++        assert!(!said_online(Err(Error::from(ErrorKind::TimedOut))).unwrap(), "a charger driver that does not answer yet");
+         assert!(!said_online(Err(Error::from(ErrorKind::NotFound))).unwrap(), "a supply without the file");
+         assert!(said_online(Err(Error::from(ErrorKind::PermissionDenied))).is_err(), "anything else is an error");
+     }
++
++    #[test]
++    fn formats_honor_magicos_version_dynamically() {
++        assert_eq!(format_os_version("AAP-LGRP1-CHN 10.0.0.175", Some("MagicOS_10.0.0")), "MagicOS 10.0.0.175");
++        assert_eq!(format_os_version("OS3.0.305.0.WMACNXM", None), "OS3.0.305.0.WMACNXM");
++    }
+ }
+diff --git a/crates/skyward-modules/src/lib.rs b/crates/skyward-modules/src/lib.rs
+index ec33ac9..842f2a7 100644
+--- a/crates/skyward-modules/src/lib.rs
++++ b/crates/skyward-modules/src/lib.rs
+@@ -14,7 +14,22 @@ pub fn source_dir(source: &str) -> Result<PathBuf> {
+         "vendor_boot" => "/lib/modules",
+         "vendor_dlkm" => "/vendor_dlkm/lib/modules",
+         "vendor" => "/vendor/lib/modules",
+-        "system_dlkm" => "/system_dlkm/flatten/lib/modules",
++        "system_dlkm" => {
++            let flat = Path::new("/system_dlkm/flatten/lib/modules");
++            if flat.is_dir() {
++                return Ok(flat.to_path_buf());
++            }
++            let base = Path::new("/system_dlkm/lib/modules");
++            if let Ok(rd) = fs::read_dir(base) {
++                for entry in rd.flatten() {
++                    let p = entry.path();
++                    if p.is_dir() && p.join("modules.dep").is_file() {
++                        return Ok(p);
++                    }
++                }
++            }
++            return Ok(base.to_path_buf());
++        }
+         _ => bail!("unknown module source {source:?}"),
+     }))
+ }
+@@ -29,7 +44,7 @@ pub fn load(dirs: &[PathBuf], names: &[String]) -> Result<Vec<PathBuf>> {
+         let file = format!("{name}.ko");
+         let dir = dirs
+             .iter()
+-            .find(|d| d.join(&file).is_file())
++            .find(|d| d.join(&file).is_file() || find_file(d, &file).is_some())
+             .ok_or_else(|| anyhow!("{file} is in none of {dirs:?}"))?;
+         let graph = parse_dep(dir)?;
+         for m in graph.load_order(std::slice::from_ref(&file)) {
+diff --git a/crates/skyward-pack/src/avb.rs b/crates/skyward-pack/src/avb.rs
+index fec92fb..8c97844 100644
+--- a/crates/skyward-pack/src/avb.rs
++++ b/crates/skyward-pack/src/avb.rs
+@@ -6,7 +6,7 @@
+ //! anything but a vbmeta image, as a stock footer left behind an image
+ //! written over the start of the partition does.
+ 
+-use anyhow::{ensure, Result};
++use anyhow::{Context, ensure, Result};
+ use sha2::{Digest, Sha256};
+ 
+ /// The unit avbtool lays an image and its vbmeta image out in.
+@@ -103,6 +103,50 @@ fn vbmeta(descriptors: &[u8], rollback_index: u64) -> Vec<u8> {
+     v
+ }
+ 
++/// The vbmeta image the stock recovery carries in its footer, which a
++/// fake-relocked bootloader checks for structure and chained-partition key.
++pub fn stock_vbmeta(stock: &[u8]) -> Result<Vec<u8>> {
++    let footer = stock.len().checked_sub(FOOTER_LEN).context("the stock image is too short to end in an AVB footer")?;
++    ensure!(stock.get(footer..footer + 4) == Some(b"AVBf".as_slice()), "the stock image does not end in an AVB footer");
++    let field = |at: usize| -> Result<u64> {
++        let bytes = stock.get(footer + at..footer + at + 8).context("the stock AVB footer ends early")?;
++        Ok(u64::from_be_bytes(bytes.try_into().expect("eight bytes")))
++    };
++    let offset = usize::try_from(field(20)?).context("the stock vbmeta offset is too large")?;
++    let size = usize::try_from(field(28)?).context("the stock vbmeta size is too large")?;
++    let vbmeta = stock.get(offset..offset.checked_add(size).context("the stock vbmeta size overflows")?).context("the stock vbmeta lies past the image")?;
++    ensure!(vbmeta.get(..4) == Some(b"AVB0".as_slice()), "the stock vbmeta is not a vbmeta image");
++    Ok(vbmeta.to_vec())
++}
++
++/// `image` laid out over a `partition_size`-byte partition beside the stock
++/// recovery's own vbmeta image, signed and chained as the phone's `vbmeta`
++/// expects, and a footer locating both. The image's data hash still differs
++/// from the stock hash descriptor, which a fake-relocked bootloader allows.
++pub fn graft(image: &[u8], stock: &[u8], partition_size: usize) -> Result<Vec<u8>> {
++    let vbmeta = stock_vbmeta(stock)?;
++    let offset = image.len().next_multiple_of(BLOCK);
++    let end = offset + vbmeta.len().next_multiple_of(BLOCK);
++    ensure!(
++        end + BLOCK <= partition_size,
++        "a {}-byte image and its vbmeta image do not fit a {partition_size}-byte partition beside its footer",
++        image.len()
++    );
++    let mut out = Vec::with_capacity(partition_size);
++    out.extend_from_slice(image);
++    out.resize(offset, 0);
++    out.extend_from_slice(&vbmeta);
++    out.resize(partition_size - FOOTER_LEN, 0);
++    out.extend_from_slice(b"AVBf");
++    out.extend_from_slice(&1u32.to_be_bytes());
++    out.extend_from_slice(&0u32.to_be_bytes());
++    for n in [image.len(), offset, vbmeta.len()] {
++        out.extend_from_slice(&(n as u64).to_be_bytes());
++    }
++    out.resize(partition_size, 0);
++    Ok(out)
++}
++
+ /// The rollback index of the unsigned vbmeta image at `vbmeta_offset` in a
+ /// stock recovery image, which the built recovery carries on: the
+ /// bootloader refuses an image whose index is below the one stored on the
+@@ -152,6 +196,21 @@ mod tests {
+         assert!(footed(&image, "recovery", 12288, &SALT, 0).is_err());
+     }
+ 
++    #[test]
++    fn grafting_keeps_the_stock_vbmeta_and_points_the_footer_at_it() {
++        let stock = avbtool(4096);
++        let official = stock_vbmeta(stock).unwrap();
++        let image = vec![b'C'; 10000];
++        let out = graft(&image, stock, 81920).unwrap();
++        assert_eq!(out.len(), 81920);
++        assert_eq!(&out[..10000], &image[..]);
++        let footer = out.len() - FOOTER_LEN;
++        assert_eq!(&out[footer..footer + 4], b"AVBf");
++        let field = |at: usize| u64::from_be_bytes(out[footer + at..footer + at + 8].try_into().unwrap()) as usize;
++        assert_eq!((field(12), field(20), field(28)), (10000, 12288, official.len()));
++        assert_eq!(&out[12288..12288 + official.len()], &official[..]);
++    }
++
+     #[test]
+     fn the_rollback_index_is_carried_from_the_stock_image() {
+         for len in [4096, 1000] {
+diff --git a/crates/skyward-pack/src/main.rs b/crates/skyward-pack/src/main.rs
+index badefa7..b1564a0 100644
+--- a/crates/skyward-pack/src/main.rs
++++ b/crates/skyward-pack/src/main.rs
+@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
+ 
+ mod avb;
+ mod described;
++mod sepolicy;
+ 
+ use skyward_bootimg::{BootImage, Ramdisk};
+ 
+@@ -128,7 +129,23 @@ fn main() -> Result<()> {
+         Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, out } => {
+             let size = partition_size(&stock)?;
+             let mut img = BootImage::read(&stock)?;
++            // A local HNAAP option: take the ramdisk from a separate
++            // LZ4-compressed newc archive (e.g. prepared from a known
++            // third-party recovery base) while keeping the stock boot
++            // header, partition size and official vbmeta/footer.
++            if let Some(path) = std::env::var_os("SKYWARD_RAMDISK_LZ4") {
++                img.ramdisk = std::fs::read(Path::new(&path)).with_context(|| format!("read {}", Path::new(&path).display()))?;
++            }
+             let mut rd = Ramdisk::decode(&img.ramdisk)?;
++            // Honor's stock recovery ramdisk carries its own recovery UI
++            // resources, build intermediates and a dload helper that Skyward
++            // never reads; dropping them keeps the 64 MiB image within the
++            // bootloader's ramdisk limit. (Local HNAAP port patch.)
++            if std::env::var_os("SKYWARD_TRIM_STOCK").is_some() {
++                let before = rd.entries.len();
++                rd.entries.retain(|e| !(e.name == "obj" || e.name.starts_with("obj/") || e.name == "res" || e.name.starts_with("res/") || e.name == "dload" || e.name.starts_with("dload/")));
++                eprintln!("trimmed stock recovery ramdisk: {} -> {} entries", before, rd.entries.len());
++            }
+             // A stock recovery ramdisk has no third-party tree; refuse to build
+             // on top of another custom recovery.
+             if let Some(e) = rd.entries.iter().find(|e| e.name == "FFiles" || e.name.starts_with("twres")) {
+@@ -136,6 +153,26 @@ fn main() -> Result<()> {
+             }
+             let read = |p: &PathBuf| std::fs::read(p).with_context(|| format!("read {}", p.display()));
+             skyward_config::DeviceConfig::load(&config)?;
++            // Honor's stock recovery runs enforcing, and its `recovery`
++            // domain may not even make Skyward's log file. As on other
++            // phones whose stock recovery is permissive, mark only that
++            // domain permissive in the compiled policy: every other type
++            // and byte of the policy stays as it was. (Local HNAAP patch.)
++            if std::env::var_os("SKYWARD_PERMISSIVE_RECOVERY").is_some() {
++                // On Honor the stock policy lives in vendor_boot's vendor
++                // ramdisk, not in recovery's own ramdisk; add the patched
++                // copy to the recovery ramdisk so its archive overlays the
++                // vendor one. SKYWARD_STOCK_SEPOLICY names that stock file.
++                let source = std::env::var_os("SKYWARD_STOCK_SEPOLICY").context("SKYWARD_STOCK_SEPOLICY names the stock vendor_boot sepolicy")?;
++                let stock = std::fs::read(&source).with_context(|| format!("read {}", Path::new(&source).display()))?;
++                let patched = sepolicy::permissive(&stock, &["recovery".to_string()]).context("make the recovery domain permissive in the stock policy")?;
++                ensure!(sepolicy::is_permissive(&patched, "recovery")?, "recovery is not permissive in the policy written");
++                eprintln!("made the recovery domain permissive in sepolicy ({} -> {} bytes)", stock.len(), patched.len());
++                match rd.find("sepolicy") {
++                    Some(_) => rd.replace("sepolicy", patched)?,
++                    None => rd.add("sepolicy", 0o644, patched)?,
++                }
++            }
+             rd.replace(paths::RECOVERY, read(&binary)?)?;
+             // Install scripts look for the commands a stock recovery lacks
+             // among its programs, and its unzip there too, a link to ziptool
+@@ -154,7 +191,9 @@ fn main() -> Result<()> {
+             if rd.find(paths::TASK_PROFILES).is_none() {
+                 rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
+             }
+-            rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
++            if std::env::var_os("SKYWARD_SKIP_MTP_RC").is_none() {
++                rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
++            }
+             // On an unlocked device adbd keeps root when ro.secure is 0 and
+             // lets any computer in without authorization when ro.adb.secure is
+             // 0; init lets a later line of a property file override an earlier
+@@ -170,13 +209,24 @@ fn main() -> Result<()> {
+             rd.replace(paths::PROP_DEFAULT, props)?;
+             img.ramdisk = rd.encode()?;
+             let bytes = img.to_bytes()?;
+-            // The bootloader holds the rollback index of each partition
+-            // against the one stored on the phone: the stock recovery set
+-            // the bar the built recovery has to keep up with, as an index
+-            // below it is refused as a rollback even unlocked.
+-            let rollback_index = avb::stock_rollback_index(&std::fs::read(&stock).with_context(|| format!("read {}", stock.display()))?)
+-                .with_context(|| format!("{} has no vbmeta image the rollback index is read of", stock.display()))?;
+-            write(&out, &img, &avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes), rollback_index)?)
++            let stock_bytes = std::fs::read(&stock).with_context(|| format!("read {}", stock.display()))?;
++            let built = if std::env::var_os("SKYWARD_GRAFT_STOCK_VBMETA").is_some() {
++                // A fake-relocked bootloader validates the chained partition's
++                // vbmeta structure and key; keep the official recovery vbmeta
++                // and footer and let only the data hash differ. (Local HNAAP
++                // patch.)
++                eprintln!("grafted the stock recovery's official vbmeta and footer into the image");
++                avb::graft(&bytes, &stock_bytes, size)?
++            } else {
++                // The bootloader holds the rollback index of each partition
++                // against the one stored on the phone: the stock recovery set
++                // the bar the built recovery has to keep up with, as an index
++                // below it is refused as a rollback even unlocked.
++                let rollback_index = avb::stock_rollback_index(&stock_bytes)
++                    .with_context(|| format!("{} has no vbmeta image the rollback index is read of", stock.display()))?;
++                avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes), rollback_index)?
++            };
++            write(&out, &img, &built)
+         }
+         Cmd::Stock { config, out } => {
+             let stock = skyward_config::DeviceConfig::load(&config)?.stock.with_context(|| format!("{} names no stock build", config.display()))?;
+diff --git a/crates/skyward-pack/src/sepolicy.rs b/crates/skyward-pack/src/sepolicy.rs
+new file mode 100644
+index 0000000..7c4f10a
+--- /dev/null
++++ b/crates/skyward-pack/src/sepolicy.rs
+@@ -0,0 +1,251 @@
++//! Make domains permissive in a compiled (kernel) SELinux policy, as a
++//! recovery's `/sepolicy` holds it.
++//!
++//! Some stock recoveries load a policy in which the recovery's own domain
++//! may not do what Skyward does, such as make a file in its own folder in
++//! the ramdisk, and their kernels do not log the denials. Marking the domain
++//! permissive leaves the rest of the policy as it is: SELinux still labels
++//! and checks everything, and only refuses nothing the domain does.
++//!
++//! A kernel policy keeps the permissive domains in a bitmap near its start,
++//! after its header and its policy capabilities, each domain by its type's
++//! value. Only that bitmap changes; every other byte stays.
++
++use anyhow::{bail, ensure, Context, Result};
++
++const MAGIC: u32 = 0xf97c_ff8c;
++/// The first policy version with a permissive map.
++const PERMISSIVE_SINCE: u32 = 23;
++/// The newest policy version this reads.
++const NEWEST: u32 = 33;
++/// The bits each node of a bitmap holds.
++const NODE_BITS: u32 = 64;
++/// A type's properties: a primary type, not an alias or an attribute.
++const PRIMARY: u32 = 1;
++
++fn u32_at(b: &[u8], at: usize) -> Result<u32> {
++    let bytes = b.get(at..at + 4).context("the policy ends early")?;
++    Ok(u32::from_le_bytes(bytes.try_into().expect("four bytes")))
++}
++
++/// A bitmap as the policy writes it: its nodes, each the first bit it holds
++/// and its 64 bits; and where it ends in the policy.
++struct Ebitmap {
++    highbit: u32,
++    nodes: Vec<(u32, u64)>,
++}
++
++impl Ebitmap {
++    fn read(b: &[u8], at: usize) -> Result<(Ebitmap, usize)> {
++        let (size, highbit, count) = (u32_at(b, at)?, u32_at(b, at + 4)?, u32_at(b, at + 8)?);
++        ensure!(size == NODE_BITS, "a bitmap of nodes of {size} bits");
++        let mut nodes = Vec::with_capacity(count as usize);
++        let mut o = at + 12;
++        for _ in 0..count {
++            let start = u32_at(b, o)?;
++            let bits = u64::from_le_bytes(b.get(o + 4..o + 12).context("the policy ends early")?.try_into().expect("eight bytes"));
++            ensure!(start % NODE_BITS == 0 && start < highbit, "a bitmap node at bit {start}");
++            nodes.push((start, bits));
++            o += 12;
++        }
++        Ok((Ebitmap { highbit, nodes }, o))
++    }
++
++    fn set(&mut self, bit: u32) {
++        let start = bit / NODE_BITS * NODE_BITS;
++        match self.nodes.binary_search_by_key(&start, |&(s, _)| s) {
++            Ok(i) => self.nodes[i].1 |= 1 << (bit % NODE_BITS),
++            Err(i) => self.nodes.insert(i, (start, 1 << (bit % NODE_BITS))),
++        }
++        self.highbit = self.highbit.max(start + NODE_BITS);
++    }
++
++    fn get(&self, bit: u32) -> bool {
++        let start = bit / NODE_BITS * NODE_BITS;
++        self.nodes.iter().any(|&(s, bits)| s == start && bits >> (bit % NODE_BITS) & 1 == 1)
++    }
++
++    fn write(&self, out: &mut Vec<u8>) {
++        for v in [NODE_BITS, self.highbit, self.nodes.len() as u32] {
++            out.extend_from_slice(&v.to_le_bytes());
++        }
++        for &(start, bits) in &self.nodes {
++            out.extend_from_slice(&start.to_le_bytes());
++            out.extend_from_slice(&bits.to_le_bytes());
++        }
++    }
++}
++
++/// Where the permissive map starts in `b`, after the header and the policy
++/// capabilities.
++fn permissive_map_at(b: &[u8]) -> Result<usize> {
++    ensure!(u32_at(b, 0)? == MAGIC, "not a kernel SELinux policy");
++    let target_len = u32_at(b, 4)? as usize;
++    ensure!(b.get(8..8 + target_len) == Some(b"SE Linux".as_slice()), "not a kernel SELinux policy");
++    let o = 8 + target_len;
++    let version = u32_at(b, o)?;
++    ensure!((PERMISSIVE_SINCE..=NEWEST).contains(&version), "policy version {version}");
++    // version, config, the number of symbol tables and of object contexts;
++    // then the policy capabilities, a bitmap.
++    let (_, after_caps) = Ebitmap::read(b, o + 16).context("read the policy capabilities")?;
++    Ok(after_caps)
++}
++
++/// The value of the primary type `name`: its record in the policy's table of
++/// types, its name's length, its value, its properties and its bounds, then
++/// its name, found once, with the records after it read as records of the
++/// same table.
++fn type_value(b: &[u8], name: &str) -> Result<u32> {
++    let n = name.as_bytes();
++    let len = (n.len() as u32).to_le_bytes();
++    let mut found = Vec::new();
++    let last = b.len().checked_sub(16 + n.len()).context("the policy ends early")?;
++    for at in 0..=last {
++        if b[at..at + 4] == len && &b[at + 16..at + 16 + n.len()] == n && u32_at(b, at + 8)? == PRIMARY && u32_at(b, at + 12)? == 0 {
++            found.push(at);
++        }
++    }
++    let at = match found.as_slice() {
++        [at] => *at,
++        [] => bail!("the policy has no type {name}"),
++        many => bail!("the policy names a type {name} at {} places", many.len()),
++    };
++    let value = u32_at(b, at + 4)?;
++    // The records after it are types too: a name of a type's letters, its
++    // properties those of a type or an attribute, its value a type's.
++    let mut o = at;
++    for _ in 0..8 {
++        let (l, v, props) = (u32_at(b, o)? as usize, u32_at(b, o + 4)?, u32_at(b, o + 8)?);
++        let word = b.get(o + 16..o + 16 + l).context("the policy ends early")?;
++        ensure!(
++            (1..256).contains(&l)
++                && v > 0
++                && v < 1 << 16
++                && props <= 3
++                && word.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(c)),
++            "what follows the type {name} is not the policy's table of types"
++        );
++        o += 16 + l;
++    }
++    Ok(value)
++}
++
++/// `policy` with each of `domains` permissive, and nothing else changed.
++pub fn permissive(policy: &[u8], domains: &[String]) -> Result<Vec<u8>> {
++    let at = permissive_map_at(policy)?;
++    let (mut map, end) = Ebitmap::read(policy, at).context("read the permissive map")?;
++    for domain in domains {
++        map.set(type_value(policy, domain).with_context(|| format!("find the domain {domain}"))?);
++    }
++    let mut out = Vec::with_capacity(policy.len() + 12 * domains.len());
++    out.extend_from_slice(&policy[..at]);
++    map.write(&mut out);
++    out.extend_from_slice(&policy[end..]);
++    Ok(out)
++}
++
++/// Whether `domain` is permissive in `policy`.
++pub fn is_permissive(policy: &[u8], domain: &str) -> Result<bool> {
++    let (map, _) = Ebitmap::read(policy, permissive_map_at(policy)?)?;
++    Ok(map.get(type_value(policy, domain)?))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A policy written as the kernel's is laid out at its start: header,
++    /// capabilities, an empty permissive map; then a table of types holding
++    /// `types`, each primary.
++    fn policy(types: &[(&str, u32)]) -> Vec<u8> {
++        let mut b = Vec::new();
++        let w = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
++        w(&mut b, MAGIC);
++        w(&mut b, 8);
++        b.extend_from_slice(b"SE Linux");
++        for v in [30, 0x8000_0001, 8, 7] {
++            w(&mut b, v);
++        }
++        // Capabilities 0, 1, 2 and 5.
++        for v in [64, 64, 1, 0] {
++            w(&mut b, v);
++        }
++        b.extend_from_slice(&0x27u64.to_le_bytes());
++        // No permissive domain.
++        for v in [64, 0, 0] {
++            w(&mut b, v);
++        }
++        b.extend_from_slice(b"symbol tables follow");
++        for (name, value) in types {
++            for v in [name.len() as u32, *value, PRIMARY, 0] {
++                w(&mut b, v);
++            }
++            b.extend_from_slice(name.as_bytes());
++        }
++        b
++    }
++
++    fn types() -> Vec<(&'static str, u32)> {
++        // Each type asked about has the seven records after it that are
++        // read as the table's.
++        let mut t = vec![("rootfs", 164), ("recovery", 765), ("sem_wifi_service", 766), ("sysfs_sdinfo", 767), ("su", 2510)];
++        t.extend(["a", "b", "c", "d", "e", "f", "g"].into_iter().zip(768..));
++        t
++    }
++
++    #[test]
++    fn a_domain_made_permissive_is_the_only_change() {
++        let stock = policy(&types());
++        assert!(!is_permissive(&stock, "recovery").unwrap());
++        let patched = permissive(&stock, &["recovery".to_string()]).unwrap();
++        assert!(is_permissive(&patched, "recovery").unwrap());
++        assert!(!is_permissive(&patched, "rootfs").unwrap());
++        // One node of 12 bytes more, in the map; the rest the same.
++        let at = permissive_map_at(&stock).unwrap();
++        assert_eq!(patched.len(), stock.len() + 12);
++        assert_eq!(&patched[..at], &stock[..at]);
++        assert_eq!(&patched[at + 12 + 12..], &stock[at + 12..]);
++        // Bit 765 is bit 61 of the node from 704; the map reaches to 768.
++        let (map, _) = Ebitmap::read(&patched, at).unwrap();
++        assert_eq!((map.highbit, map.nodes), (768, vec![(704, 1u64 << 61)]));
++    }
++
++    #[test]
++    fn domains_in_one_node_and_in_others_are_all_kept() {
++        let stock = policy(&types());
++        let patched = permissive(&stock, &["recovery".to_string(), "sem_wifi_service".to_string(), "rootfs".to_string()]).unwrap();
++        for t in ["recovery", "sem_wifi_service", "rootfs"] {
++            assert!(is_permissive(&patched, t).unwrap(), "{t}");
++        }
++        assert!(!is_permissive(&patched, "sysfs_sdinfo").unwrap());
++        let again = permissive(&patched, &["recovery".to_string()]).unwrap();
++        assert_eq!(again, patched, "making it permissive twice changes nothing");
++    }
++
++    #[test]
++    fn a_domain_the_policy_lacks_or_names_twice_is_refused() {
++        let stock = policy(&types());
++        assert!(format!("{:#}", permissive(&stock, &["nope".to_string()]).unwrap_err()).contains("no type nope"));
++        // A second record of the name, at the very end of the policy.
++        let mut twice = types();
++        twice.push(("recovery", 999));
++        let err = permissive(&policy(&twice), &["recovery".to_string()]).unwrap_err();
++        assert!(format!("{err:#}").contains("at 2 places"), "{err:#}");
++        assert!(permissive(b"not a policy at all, not at all", &[]).is_err());
++    }
++
++    /// The phone's own policy, where one is given: `SKYWARD_SEPOLICY_SAMPLE`
++    /// names a stock recovery's /sepolicy.
++    #[test]
++    fn a_stock_policy_given_has_its_recovery_made_permissive() {
++        let Ok(path) = std::env::var("SKYWARD_SEPOLICY_SAMPLE") else { return };
++        let stock = std::fs::read(&path).unwrap();
++        let patched = permissive(&stock, &["recovery".to_string()]).unwrap();
++        assert!(is_permissive(&patched, "recovery").unwrap() && !is_permissive(&stock, "recovery").unwrap());
++        let at = permissive_map_at(&stock).unwrap();
++        let (_, end) = Ebitmap::read(&stock, at).unwrap();
++        let (_, new_end) = Ebitmap::read(&patched, at).unwrap();
++        assert_eq!(&patched[new_end..], &stock[end..], "{path}: everything after the map unchanged");
++        eprintln!("{path}: recovery is type {}, {} bytes -> {}", type_value(&stock, "recovery").unwrap(), stock.len(), patched.len());
++    }
++}
+diff --git a/crates/skyward-programs/src/description.rs b/crates/skyward-programs/src/description.rs
+index c60b2c9..e59c257 100644
+--- a/crates/skyward-programs/src/description.rs
++++ b/crates/skyward-programs/src/description.rs
+@@ -57,7 +57,7 @@ impl Described {
+ /// phone's own programs register in the place the framework's descriptions
+ /// are read from: the directory takes a description that says it is the
+ /// phone's own there for none at all.
+-pub fn offering(names: &[String]) -> Result<String> {
++pub fn offering(names: &[String], known: &[Described]) -> Result<String> {
+     let mut out = String::from("<manifest version=\"1.0\" type=\"framework\">\n");
+     let mut told: Vec<&String> = Vec::new();
+     for name in names {
+@@ -65,9 +65,20 @@ pub fn offering(names: &[String]) -> Result<String> {
+             continue;
+         }
+         told.push(name);
+-        let service = Described::named(name)?;
++        // The version is part of what the directory reads: a description
++        // that names a service without one is taken for none of it, and
++        // the service is turned away as told of by nobody. The phone's own
++        // description gives it, and a service the recovery starts itself
++        // gives none, which reads as the first version of its package.
++        let mut service = known.iter().find(|d| d.name() == *name).cloned().unwrap_or(Described::named(name)?);
++        if service.version.is_none() {
++            service.version = Some("1".into());
++        }
+         out.push_str("    <hal format=\"aidl\">\n");
+         out.push_str(&format!("        <name>{}</name>\n", service.package));
++        if let Some(version) = &service.version {
++            out.push_str(&format!("        <version>{version}</version>\n"));
++        }
+         out.push_str(&format!("        <fqname>{}/{}</fqname>\n", service.interface, service.instance));
+         out.push_str("    </hal>\n");
+     }
+@@ -205,14 +216,14 @@ mod tests {
+         ]
+         .map(str::to_string)
+         .to_vec();
+-        let text = offering(&names).unwrap();
++        let text = offering(&names, &[]).unwrap();
+         assert!(text.starts_with("<manifest version=\"1.0\" type=\"framework\">\n"), "as what the running system offers");
+         let read: Vec<Described> = read(&text).unwrap();
+         assert_eq!(read.iter().map(Described::name).collect::<Vec<_>>(), names[..3]);
+-        assert!(read.iter().all(|d| d.kind == Kind::Aidl && d.version.is_none()));
+-        assert_eq!(offering(&[]).unwrap(), "<manifest version=\"1.0\" type=\"framework\">\n</manifest>\n");
++        assert!(read.iter().all(|d| d.kind == Kind::Aidl && d.version.as_deref() == Some("1")));
++        assert_eq!(offering(&[], &[]).unwrap(), "<manifest version=\"1.0\" type=\"framework\">\n</manifest>\n");
+         for name in ["android.hardware.gatekeeper@1.0::IGatekeeper/default", "IWeaver/default", "android.hardware.weaver.IWeaver", "a.<b>.IA/default", "a.IA/"] {
+-            assert!(offering(&[name.to_string()]).is_err(), "{name} names no service of the newer kind");
++            assert!(offering(&[name.to_string()], &[]).is_err(), "{name} names no service of the newer kind");
+         }
+     }
+ 
+diff --git a/crates/skyward-programs/src/phone.rs b/crates/skyward-programs/src/phone.rs
+index ad4a541..bfa8120 100644
+--- a/crates/skyward-programs/src/phone.rs
++++ b/crates/skyward-programs/src/phone.rs
+@@ -193,14 +193,20 @@ impl Phone {
+     /// each once, in the order they are told of: what the phone's own
+     /// service directory takes from the programs that register them.
+     pub fn told_of(&self) -> Vec<String> {
+-        let mut names: Vec<String> = Vec::new();
++        self.described().iter().map(Described::name).collect()
++    }
++
++    /// The services of the newer kind the phone describes, each once, with
++    /// the version the phone's own description gives them: the directory
++    /// reads a service only where its description names a version.
++    pub fn described(&self) -> Vec<Described> {
++        let mut told: Vec<Described> = Vec::new();
+         for service in self.services.iter().filter(|s| s.described.kind == Kind::Aidl) {
+-            let name = service.described.name();
+-            if !names.contains(&name) {
+-                names.push(name);
++            if !told.iter().any(|d| d.name() == service.described.name()) {
++                told.push(service.described.clone());
+             }
+         }
+-        names
++        told
+     }
+ 
+     /// Where the file a script names `path` is read now; none where it is
+diff --git a/crates/skyward-programs/tests/phones.rs b/crates/skyward-programs/tests/phones.rs
+index 6f30216..1deae99 100644
+--- a/crates/skyward-programs/tests/phones.rs
++++ b/crates/skyward-programs/tests/phones.rs
+@@ -146,7 +146,8 @@ fn every_phone_names_one_program_for_each_service() {
+             let read = phone(codename, &properties);
+             let steps = secure::steps(&read).unwrap_or_else(|e| panic!("{codename}, as the build {build:?} of its hardware: {e:#}"));
+             let told_of = read.told_of();
+-            let written = skyward_programs::description::offering(&told_of).unwrap_or_else(|e| panic!("{codename}, as the build {build:?} of its hardware: {e:#}"));
++            let described = read.described();
++            let written = skyward_programs::description::offering(&told_of, &described).unwrap_or_else(|e| panic!("{codename}, as the build {build:?} of its hardware: {e:#}"));
+             let read_back: Vec<String> = skyward_programs::description::read(&written).unwrap().iter().map(|described| described.name()).collect();
+             assert_eq!(read_back, told_of, "{codename}, as the build {build:?} of its hardware: what the directory is told of is all the phone describes");
+             for started in secure::programs(&steps) {
+diff --git a/crates/skyward-sys/src/bcb.rs b/crates/skyward-sys/src/bcb.rs
+index 97912cb..0063766 100644
+--- a/crates/skyward-sys/src/bcb.rs
++++ b/crates/skyward-sys/src/bcb.rs
+@@ -78,10 +78,13 @@ impl Bcb {
+         }
+         let command = text(&raw[COMMAND]).context("misc command")?.to_string();
+         let recovery = text(&raw[RECOVERY]).context("misc recovery message")?;
+-        let mut lines = recovery.split('\n');
++        let mut lines = recovery.split('\n').filter(|l| !l.is_empty());
+         let args = match lines.next() {
+-            None | Some("") => Vec::new(),
+-            Some("recovery") => lines.filter(|l| !l.is_empty()).map(str::to_string).collect(),
++            None => Vec::new(),
++            Some("recovery") => lines.map(str::to_string).collect(),
++            // Honor's Android writes only the options, without the leading
++            // "recovery" line, e.g. "--locale=zh-Hans-CN".
++            Some(first) if first.starts_with("--") => std::iter::once(first).chain(lines).map(str::to_string).collect(),
+             Some(_) => bail!("misc holds an unknown recovery message {recovery:?}"),
+         };
+         Ok(Bcb { command, args })
+@@ -428,9 +431,19 @@ mod tests {
+         assert_eq!(Bcb::parse(&[0u8; SIZE]).unwrap(), Bcb::default());
+     }
+ 
++    #[test]
++    fn reads_arguments_without_the_recovery_line() {
++        // Honor's Android writes the options alone into the recovery field.
++        let raw = message(b"boot-recovery", b"--locale=zh-Hans-CN\n");
++        let bcb = Bcb::parse(&raw).unwrap();
++        assert_eq!(bcb.command, "boot-recovery");
++        assert_eq!(bcb.args, ["--locale=zh-Hans-CN"]);
++        assert_eq!(bcb.request().work, Work::Menu);
++    }
++
+     #[test]
+     fn refuses_unknown_recovery_message() {
+-        assert!(Bcb::parse(&message(b"boot-recovery", b"--wipe_data\n")).is_err());
++        assert!(Bcb::parse(&message(b"boot-recovery", b"something-else\n")).is_err());
+     }
+ 
+     fn asked(command: &str, args: &[&str]) -> Request {
+diff --git a/crates/skyward-ui/src/settings.rs b/crates/skyward-ui/src/settings.rs
+index a8231e4..1c3f73f 100644
+--- a/crates/skyward-ui/src/settings.rs
++++ b/crates/skyward-ui/src/settings.rs
+@@ -306,6 +306,18 @@ impl<T: Clone + PartialEq> Keeper<T> {
+         }
+     }
+ 
++    /// What to write at once for leaving: whatever the pages show that the
++    /// file does not hold yet, wherever it stands in [`WAIT_MS`].
++    pub fn flush(&mut self, show: T, now: u64) -> Option<T> {
++        let holds = self.holds.as_ref()?;
++        if holds.as_ref() == Some(&show) {
++            self.standing = None;
++            return None;
++        }
++        self.standing = Some((show.clone(), Some(now)));
++        Some(show)
++    }
++
+     /// `shown` is in the file now.
+     pub fn written(&mut self, shown: T) {
+         self.holds = Some(Some(shown));
+diff --git a/crates/skyward/src/haptics.rs b/crates/skyward/src/haptics.rs
+index 43e241f..dc0e525 100644
+--- a/crates/skyward/src/haptics.rs
++++ b/crates/skyward/src/haptics.rs
+@@ -1,5 +1,5 @@
+ use crate::waveform::{made, scaled, share, ticks, RATE, TICKS_RATE};
+-use anyhow::{anyhow, ensure, Context, Result};
++use anyhow::{anyhow, bail, ensure, Context, Result};
+ use evdev::raw_stream::RawDevice;
+ use skyward_config::Strength;
+ use std::fs::{self, File, OpenOptions};
+@@ -12,7 +12,15 @@ use std::time::{Duration, Instant};
+ // linux/input-event-codes.h
+ const EV_FF: u16 = 0x15;
+ const FF_PERIODIC: u16 = 0x51;
++const FF_CONSTANT: u16 = 0x52;
+ const FF_CUSTOM: u16 = 0x5d;
++const FF_GAIN: u16 = 0x60;
++
++/// How long a constant-force click and the screen-off ticks play. The click
++/// is OrangeFox's button pulse, which is known to drive this motor.
++const CONSTANT_CLICK_MS: u16 = 40;
++const CONSTANT_TICKS_MS: u16 = 100;
++const CONSTANT_TICKS_SHARE: f32 = 0.75;
+ 
+ /// The ticks play at this share of the drive the driver gives samples at in
+ /// full, whatever the slider says: the 17 Ultra's own system plays them at
+@@ -50,6 +58,9 @@ enum Click {
+     /// Samples made at the motor's resonant frequency, which the driver
+     /// plays as they are, at `rate` a second.
+     Samples { data: Vec<i8>, rate: u32 },
++    /// A constant force for `duration`, which OrangeFox's recovery uses on
++    /// Honor's driver where sampled waveforms do not drive the motor.
++    Constant { duration: Duration },
+ }
+ 
+ impl Haptics {
+@@ -57,19 +68,28 @@ impl Haptics {
+     /// fills the driver's queue with what it plays, so the click is loaded
+     /// only as it is played.
+     pub fn open(cfg: &skyward_config::Haptics) -> Result<Haptics> {
+-        let (path, dev) = motor()?;
+-        let hz = resonance(&cfg.resonance)?;
+-        let click = match cfg.click {
+-            Some(id) => {
+-                eprintln!("haptics {}: clicks with waveform {id}, ticks made for a motor swinging at {hz} Hz", path.display());
+-                Click::Kept(id)
+-            }
+-            None => {
+-                eprintln!("haptics {}: clicks and ticks made for a motor swinging at {hz} Hz", path.display());
+-                Click::Samples { data: made(hz), rate: RATE }
+-            }
++        let (path, dev) = motor(cfg.constant)?;
++        let (click, ticks) = if cfg.constant {
++            eprintln!("haptics {}: clicks and ticks played as a constant force", path.display());
++            (
++                Click::Constant { duration: Duration::from_millis(CONSTANT_CLICK_MS.into()) },
++                Click::Constant { duration: Duration::from_millis(CONSTANT_TICKS_MS.into()) },
++            )
++        } else {
++            let hz = resonance(&cfg.resonance)?;
++            let click = match cfg.click {
++                Some(id) => {
++                    eprintln!("haptics {}: clicks with waveform {id}, ticks made for a motor swinging at {hz} Hz", path.display());
++                    Click::Kept(id)
++                }
++                None => {
++                    eprintln!("haptics {}: clicks and ticks made for a motor swinging at {hz} Hz", path.display());
++                    Click::Samples { data: made(hz), rate: RATE }
++                }
++            };
++            let ticks = Click::Samples { data: ticks(hz), rate: TICKS_RATE };
++            (click, ticks)
+         };
+-        let ticks = Click::Samples { data: ticks(hz), rate: TICKS_RATE };
+         Ok(Haptics { dev, click, ticks, strength: cfg.strength, scale_samples: cfg.scale_samples, playing: Arc::new(Mutex::new(None)), clicks: 0 })
+     }
+ 
+@@ -82,7 +102,11 @@ impl Haptics {
+     /// The ticks of the screen going off, as strong as the phone's own
+     /// system plays them whatever the slider says. Gives how long they play.
+     pub fn ticks(&mut self) -> Result<Duration> {
+-        self.start(true, TICKS_STRENGTH)
++        let share = match &self.ticks {
++            Click::Constant { .. } => CONSTANT_TICKS_SHARE,
++            _ => TICKS_STRENGTH,
++        };
++        self.start(true, share)
+     }
+ 
+     /// Play the ticks, or else the click, at `share` of its full strength,
+@@ -93,6 +117,12 @@ impl Haptics {
+             erase(&self.dev, slot).context("take away the click still playing")?;
+         }
+         let effect = if ticks { &self.ticks } else { &self.click };
++        let constant = matches!(effect, Click::Constant { .. });
++        if constant {
++            // OrangeFox sets the motor's gain to full before a constant
++            // click; drivers that do not take it ignore the write.
++            let _ = gain(&mut self.dev, u16::MAX);
++        }
+         let loaded = upload(&self.dev, effect, share, self.scale_samples).context("load the click")?;
+         play(&mut self.dev, loaded.slot).context("play the click")?;
+         self.clicks += 1;
+@@ -100,7 +130,8 @@ impl Haptics {
+         *playing = Some(this);
+         drop(playing);
+         let dev = self.dev.try_clone().context("share the motor")?;
+-        let length = loaded.length + if ticks { TICKS_REST } else { Duration::ZERO };
++        let rest = if ticks || constant { TICKS_REST } else { Duration::ZERO };
++        let length = loaded.length + rest;
+         // Timed from now: a thread may wait a while before it first runs.
+         let until = Instant::now() + length;
+         let playing = self.playing.clone();
+@@ -135,11 +166,12 @@ pub fn probe(cfg: &skyward_config::Haptics, position: f32, ticks: bool) -> Resul
+     Ok(())
+ }
+ 
+-/// The first input device under /dev/input that takes periodic
++/// The first input device under /dev/input that takes periodic or constant
+ /// force-feedback effects, opened for writing.
+-fn motor() -> Result<(PathBuf, File)> {
++fn motor(constant: bool) -> Result<(PathBuf, File)> {
++    let wanted = if constant { evdev::FFEffectCode::FF_CONSTANT } else { evdev::FFEffectCode::FF_PERIODIC };
+     for (path, dev) in evdev::raw_stream::enumerate() {
+-        if takes_periodic(&dev) {
++        if takes_effect(&dev, wanted) {
+             let file = OpenOptions::new().read(true).write(true).open(&path).with_context(|| format!("open {}", path.display()))?;
+             return Ok((path, file));
+         }
+@@ -147,17 +179,30 @@ fn motor() -> Result<(PathBuf, File)> {
+     Err(anyhow!("no input device takes force-feedback effects"))
+ }
+ 
+-fn takes_periodic(dev: &RawDevice) -> bool {
+-    dev.supported_ff().is_some_and(|ff| ff.contains(evdev::FFEffectCode::FF_PERIODIC))
++fn takes_effect(dev: &RawDevice, code: evdev::FFEffectCode) -> bool {
++    dev.supported_ff().is_some_and(|ff| ff.contains(code))
+ }
+ 
+ /// The motor's resonant frequency in hertz, from the file the driver says
+-/// it in, in tenths of a hertz.
++/// it in.
+ fn resonance(file: &str) -> Result<f32> {
+     let text = fs::read_to_string(file).with_context(|| format!("read {file}"))?;
+-    let tenths: u32 = text.split_whitespace().next().and_then(|n| n.parse().ok()).with_context(|| format!("{file} holds {text:?}"))?;
+-    ensure!(tenths > 0, "{file} says the motor swings at 0 Hz");
+-    Ok(tenths as f32 / 10.0)
++    let hz = parse_resonance(&text).with_context(|| format!("{file} holds {text:?}"))?;
++    ensure!(hz > 0.0, "{file} says the motor swings at 0 Hz");
++    Ok(hz)
++}
++
++/// What a driver wrote says the motor's resonant frequency: tenths of a
++/// hertz where it gives the number alone, as Qualcomm's drivers do, and
++/// hertz where it names the unit, as Honor's writes `176 Hz`.
++fn parse_resonance(text: &str) -> Result<f32> {
++    let mut words = text.split_whitespace();
++    let number: f32 = words.next().and_then(|n| n.parse().ok()).context("no number")?;
++    match (words.next(), words.next()) {
++        (None, _) => Ok(number / 10.0),
++        (Some(unit), None) if unit.eq_ignore_ascii_case("hz") => Ok(number),
++        (Some(unit), _) => bail!("unknown unit {unit:?}"),
++    }
+ }
+ 
+ /// A click as the driver loaded it: the slot the kernel keeps it in, and
+@@ -185,6 +230,25 @@ struct Samples {
+ /// themselves and the magnitude is the full one.
+ fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<Loaded> {
+     let share = share.clamp(0.0, 1.0);
++    if let Click::Constant { duration } = click {
++        let constant = libc::ff_constant_effect {
++            level: (share * f32::from(i16::MAX)).round() as i16,
++            envelope: libc::ff_envelope { attack_length: 0, attack_level: 0, fade_length: 0, fade_level: 0 },
++        };
++        let mut u = [0u64; 4];
++        const _: () = assert!(std::mem::size_of::<libc::ff_constant_effect>() <= std::mem::size_of::<[u64; 4]>());
++        unsafe { std::ptr::write(u.as_mut_ptr().cast::<libc::ff_constant_effect>(), constant) };
++        let mut effect = libc::ff_effect {
++            type_: FF_CONSTANT,
++            id: -1,
++            direction: 0,
++            trigger: libc::ff_trigger { button: 0, interval: 0 },
++            replay: libc::ff_replay { length: u16::try_from(duration.as_millis())?, delay: 0 },
++            u,
++        };
++        submit(dev, &mut effect)?;
++        return Ok(Loaded { slot: effect.id, length: *duration });
++    }
+     // Kept until the driver has copied what the effect points to.
+     let lighter = match click {
+         Click::Samples { data, .. } if scale_samples => Some(scaled(data, share)),
+@@ -208,6 +272,7 @@ fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<
+             samples.data = lighter.as_deref().unwrap_or(data).as_ptr();
+             (std::mem::size_of::<Samples>(), (&mut samples as *mut Samples).cast::<i16>())
+         }
++        Click::Constant { .. } => unreachable!("the constant effect returned above"),
+     };
+     let periodic = libc::ff_periodic_effect {
+         waveform: FF_CUSTOM,
+@@ -230,12 +295,7 @@ fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<
+     // The union holds the periodic effect; it is exactly as large.
+     const _: () = assert!(std::mem::size_of::<libc::ff_periodic_effect>() == std::mem::size_of::<[u64; 4]>());
+     effect.u = unsafe { std::mem::transmute::<libc::ff_periodic_effect, [u64; 4]>(periodic) };
+-    // EVIOCSFF: _IOW('E', 0x80, struct ff_effect)
+-    let size = std::mem::size_of::<libc::ff_effect>() as u32;
+-    let request = (1u32 << 30) | (size << 16) | (u32::from(b'E') << 8) | 0x80;
+-    if unsafe { libc::ioctl(dev.as_raw_fd(), request as _, &mut effect) } < 0 {
+-        return Err(io::Error::last_os_error().into());
+-    }
++    submit(dev, &mut effect)?;
+     let length = match click {
+         Click::Kept(id) => {
+             let [_, seconds, millis] = kept;
+@@ -245,10 +305,29 @@ fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<
+         }
+         // The queue is full before the samples start playing.
+         Click::Samples { data, rate } => Duration::from_secs_f64(data.len() as f64 / f64::from(*rate)),
++        Click::Constant { .. } => unreachable!("the constant effect returned above"),
+     };
+     Ok(Loaded { slot: effect.id, length })
+ }
+ 
++/// Hand the driver an effect, EVIOCSFF: _IOW('E', 0x80, struct ff_effect).
++fn submit(dev: &File, effect: &mut libc::ff_effect) -> Result<()> {
++    let size = std::mem::size_of::<libc::ff_effect>() as u32;
++    let request = (1u32 << 30) | (size << 16) | (u32::from(b'E') << 8) | 0x80;
++    if unsafe { libc::ioctl(dev.as_raw_fd(), request as _, effect) } < 0 {
++        return Err(io::Error::last_os_error().into());
++    }
++    Ok(())
++}
++
++/// Set the motor's overall gain, as OrangeFox's recovery does before a
++/// constant-force click.
++fn gain(dev: &mut File, value: u16) -> io::Result<()> {
++    let event = libc::input_event { time: libc::timeval { tv_sec: 0, tv_usec: 0 }, type_: EV_FF, code: FF_GAIN, value: i32::from(value) };
++    let bytes = unsafe { std::slice::from_raw_parts((&event as *const libc::input_event).cast::<u8>(), std::mem::size_of::<libc::input_event>()) };
++    dev.write_all(bytes)
++}
++
+ /// Start the loaded effect in slot `id`.
+ fn play(dev: &mut File, id: i16) -> io::Result<()> {
+     let event = libc::input_event { time: libc::timeval { tv_sec: 0, tv_usec: 0 }, type_: EV_FF, code: id as u16, value: 1 };
+@@ -265,3 +344,16 @@ fn erase(dev: &File, id: i16) -> io::Result<()> {
+     }
+     Ok(())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn resonance_is_read_in_tenths_or_in_hertz_where_its_unit_is_named() {
++        assert!((parse_resonance("1724\n").unwrap() - 172.4).abs() < 0.01);
++        assert!((parse_resonance("176 Hz\n").unwrap() - 176.0).abs() < 0.01);
++        assert!(parse_resonance("176 rpm").is_err());
++        assert!(parse_resonance("").is_err());
++    }
++}
+diff --git a/crates/skyward/src/input.rs b/crates/skyward/src/input.rs
+index 879ca71..9903ae8 100644
+--- a/crates/skyward/src/input.rs
++++ b/crates/skyward/src/input.rs
+@@ -76,6 +76,10 @@ struct Panel {
+     x_range: (i32, i32),
+     y_range: (i32, i32),
+     slots: Slots,
++    /// A single-slot panel whose driver signals touch down/up with
++    /// BTN_TOUCH while repeating ABS_MT_TRACKING_ID 0, as Honor's
++    /// input_mt_wrapper does.
++    btn_touch: bool,
+     /// The kernel dropped events that were not read in time; what arrives
+     /// up to the next report is incomplete.
+     dropped: bool,
+@@ -105,7 +109,8 @@ impl Panel {
+             return Err(io::Error::last_os_error()).context("stamp touch events with the monotonic clock");
+         }
+         set_nonblocking(dev.as_raw_fd()).context("make touch non-blocking")?;
+-        let mut panel = Panel { dev, path, x_range, y_range, slots: Slots::new(slots), dropped: false };
++        let btn_touch = slots == 1 && dev.supported_keys().is_some_and(|k| k.contains(KeyCode::BTN_TOUCH));
++        let mut panel = Panel { dev, path, x_range, y_range, slots: Slots::new(slots), btn_touch, dropped: false };
+         // The kernel drops a position equal to the one a slot already holds,
+         // so a touch landing where the last one lifted carries no position;
+         // start from what the panel holds now.
+@@ -116,11 +121,25 @@ impl Panel {
+ 
+     /// Read the current slot and every slot's finger back from the panel.
+     fn resync(&mut self) -> io::Result<()> {
++        let state = self.dev.get_abs_state()?;
+         let count = self.slots.count();
+-        let current = self.dev.get_abs_state()?[usize::from(AbsoluteAxisCode::ABS_MT_SLOT.0)].value as usize;
+-        let contacts = slot_values(&self.dev, AbsoluteAxisCode::ABS_MT_TRACKING_ID, count)?;
+-        let xs = slot_values(&self.dev, AbsoluteAxisCode::ABS_MT_POSITION_X, count)?;
+-        let ys = slot_values(&self.dev, AbsoluteAxisCode::ABS_MT_POSITION_Y, count)?;
++        let current = (state[usize::from(AbsoluteAxisCode::ABS_MT_SLOT.0)].value.max(0) as usize).min(count - 1);
++        // Some panels, such as Honor's input_mt_wrapper, expose MT axes
++        // without initializing the kernel's MT slots, so EVIOCGMTSLOTS
++        // answers EINVAL while EVIOCGABS still gives the current values.
++        let values = |axis: AbsoluteAxisCode| match slot_values(&self.dev, axis, count) {
++            Ok(values) => Ok(values),
++            Err(_) if count == 1 => Ok(vec![state[usize::from(axis.0)].value]),
++            Err(e) => Err(e),
++        };
++        let contacts = if self.btn_touch {
++            let keys = self.dev.get_key_state()?;
++            vec![if keys.contains(KeyCode::BTN_TOUCH) { 0 } else { -1 }]
++        } else {
++            values(AbsoluteAxisCode::ABS_MT_TRACKING_ID)?
++        };
++        let xs = values(AbsoluteAxisCode::ABS_MT_POSITION_X)?;
++        let ys = values(AbsoluteAxisCode::ABS_MT_POSITION_Y)?;
+         self.slots.restore(current, &contacts, &xs, &ys);
+         Ok(())
+     }
+@@ -147,7 +166,11 @@ impl Panel {
+                     out.extend(self.slots.report(place).into_iter().map(|touch| Event::Touch(touch, at)));
+                 }
+                 _ if self.dropped => {}
++                EventSummary::Key(_, KeyCode::BTN_TOUCH, v) if self.btn_touch => self.slots.contact(if v != 0 { 0 } else { -1 }),
+                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_SLOT, v) => self.slots.select(v as usize),
++                // Honor's input_mt_wrapper repeats tracking ID 0 on every
++                // report and signals the finger lifting with BTN_TOUCH.
++                EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_TRACKING_ID, _) if self.btn_touch => {}
+                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_TRACKING_ID, v) => self.slots.contact(v),
+                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_POSITION_X, v) => self.slots.x(v),
+                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_POSITION_Y, v) => self.slots.y(v),
+diff --git a/crates/skyward/src/keys.rs b/crates/skyward/src/keys.rs
+index 8cd0425..1f642a3 100644
+--- a/crates/skyward/src/keys.rs
++++ b/crates/skyward/src/keys.rs
+@@ -6,6 +6,7 @@
+ 
+ use anyhow::{Context, Result};
+ use skyward_config::Service;
++use skyward_programs::description::Described;
+ use skyward_programs::naming::{self, Does};
+ use skyward_programs::phone::{self, Partition, Phone, PARTITIONS};
+ use skyward_programs::secure::{self, Driver, Step};
+@@ -19,7 +20,7 @@ pub struct Found {
+     /// service directory takes from the programs that register them, and
+     /// what the recovery's is told of, so that each of the phone's
+     /// programs registers there all it registers on the phone.
+-    pub described: Vec<String>,
++    pub described: Vec<Described>,
+     /// What to do to use the phone's keys, in order, or why the partitions
+     /// do not say.
+     pub steps: Result<Vec<Step>>,
+@@ -41,7 +42,7 @@ pub fn found(slot: skyward_vab::Slot, libraries: Option<&Path>) -> Result<Found>
+         name(&unnamed)?;
+         phone = read(slot, libraries)?;
+     }
+-    Ok(Found { described: phone.told_of(), steps: secure::steps(&phone) })
++    Ok(Found { described: phone.described(), steps: secure::steps(&phone) })
+ }
+ 
+ /// The phone as the partitions of the slot's installed system describe it,
+@@ -55,7 +56,14 @@ fn read(slot: skyward_vab::Slot, libraries: Option<&Path>) -> Result<Phone> {
+     let mut partitions = Vec::new();
+     for name in PARTITIONS {
+         let named = format!("{name}{}", slot.suffix());
+-        let partition = mounted.iter().find(|m| m.partition == named).with_context(|| format!("{named} is not mounted"))?;
++        // A phone need not have every partition init reads: this one carries
++        // no odm at all, its vendor holds what odm holds elsewhere. Init on
++        // such a phone reads the scripts of the partitions it has, so the
++        // recovery does too instead of giving up on the keys.
++        let Some(partition) = mounted.iter().find(|m| m.partition == named) else {
++            skyward_sys::kmsg(&format!("{named} is not mounted, the phone has no such partition: its scripts are left unread"))?;
++            continue;
++        };
+         partitions.push(Partition::mounted(name, &partition.mount_point));
+     }
+     Phone::read(partitions, properties, libraries)
+diff --git a/crates/skyward/src/main.rs b/crates/skyward/src/main.rs
+index ac8f652..d4ab448 100644
+--- a/crates/skyward/src/main.rs
++++ b/crates/skyward/src/main.rs
+@@ -605,9 +605,9 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
+     // the directory is told of all the phone describes, as the phone's
+     // own is.
+     let mut told = registering.clone();
+-    told.extend(described.into_iter().filter(|name| !registering.contains(name)));
++    told.extend(described.iter().map(|d| d.name()).filter(|name| !registering.contains(name)));
+     if !told.is_empty() {
+-        secure::publish_descriptions(&told)?;
++        secure::publish_descriptions(&told, &described)?;
+         skyward_sys::kmsg(&format!("the service directory is told of {} of the phone's own services", told.len()))?;
+     }
+     let libraries = secure::libraries()?;
+diff --git a/crates/skyward/src/pty.rs b/crates/skyward/src/pty.rs
+index d304212..e96b68c 100644
+--- a/crates/skyward/src/pty.rs
++++ b/crates/skyward/src/pty.rs
+@@ -133,6 +133,16 @@ impl Shell {
+         Ok(holder as u32 == self.child.id())
+     }
+ 
++    /// End the shell and whatever it runs before the phone leaves.
++    pub fn stop(&mut self) {
++        let pid = self.child.id() as libc::pid_t;
++        unsafe {
++            libc::kill(-pid, libc::SIGKILL);
++            libc::kill(pid, libc::SIGKILL);
++        }
++        let _ = self.child.wait();
++    }
++
+     /// Have the shell, waiting for a command, go to `folder`: whatever was
+     /// typed on its line is cleared, and the command shows as if typed.
+     pub fn change_to(&mut self, folder: &str) -> Result<()> {
+diff --git a/crates/skyward/src/secure.rs b/crates/skyward/src/secure.rs
+index deefa91..e31d85f 100644
+--- a/crates/skyward/src/secure.rs
++++ b/crates/skyward/src/secure.rs
+@@ -202,7 +202,7 @@ fn image(file: &Path) -> Result<(u64, u64)> {
+ /// description of one program or in the one a whole partition shares, and
+ /// the directory reads the whole of its description directory at once, so
+ /// that one file it cannot make sense of leaves it describing nothing.
+-pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
++pub fn publish_descriptions(wanted: &[String], known: &[skyward_programs::description::Described]) -> Result<()> {
+     let into = Path::new(RECOVERY_DESCRIPTIONS);
+     fs::create_dir_all(into).with_context(|| format!("make {}", into.display()))?;
+     // Both directories read these as the users their init scripts name,
+@@ -225,7 +225,7 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
+         told.extend(services.iter().map(skyward_programs::description::Described::name));
+     }
+     let untold: Vec<String> = wanted.iter().filter(|name| !told.contains(name)).cloned().collect();
+-    fs::write(&to, skyward_programs::description::offering(&untold)?).with_context(|| format!("write {}", to.display()))?;
++    fs::write(&to, skyward_programs::description::offering(&untold, known)?).with_context(|| format!("write {}", to.display()))?;
+     fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o644)).with_context(|| format!("let every user read {}", to.display()))?;
+     let rewritten = say_framework(into)?;
+     // The directory reads the descriptions once and keeps to them, so one
+@@ -237,7 +237,9 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
+     // The first it does not know described settles that it starts again.
+     let mut unknown = false;
+     for name in wanted {
+-        if !skyward_binder::service::declared(&binder, name).with_context(|| format!("ask the service directory whether it knows {name} described"))? {
++        if !skyward_binder::service::declared(&binder, name)
++            .with_context(|| format!("ask the service directory whether it knows {name} described"))?
++        {
+             unknown = true;
+             break;
+         }
+diff --git a/crates/skyward/src/services.rs b/crates/skyward/src/services.rs
+index addcc9b..86c36a2 100644
+--- a/crates/skyward/src/services.rs
++++ b/crates/skyward/src/services.rs
+@@ -16,9 +16,16 @@ use std::os::unix::fs::PermissionsExt;
+ use std::os::unix::process::CommandExt;
+ use std::path::{Path, PathBuf};
+ use std::process::{Command, ExitStatus, Stdio};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Mutex, OnceLock};
+ use std::thread;
+ use std::time::{Duration, Instant};
+ 
++/// Whether the recovery is leaving: a service that ends is not started again.
++static STOPPING: AtomicBool = AtomicBool::new(false);
++/// The programs started and kept running, in the order they were started.
++static SUPERVISED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
++
+ /// A program that ends sooner than this after starting waits this long
+ /// before it is started again.
+ const RESTART_DELAY: Duration = Duration::from_secs(1);
+@@ -80,6 +87,7 @@ pub fn start(programs: &[Started], libraries: Option<&Path>) -> Result<()> {
+         {
+             skyward_sys::set_prop(property, "")?;
+         }
++        remember(&s.path);
+         let waiting = s.clone();
+         let name = Path::new(&s.path).file_name().map_or_else(|| s.path.clone(), |n| n.to_string_lossy().into_owned());
+         thread::Builder::new().name(name).spawn(move || supervise(&s, &who, &given)).context("start a supervising thread")?;
+@@ -411,8 +419,11 @@ fn ready(s: &Service) -> Result<()> {
+     }
+ }
+ 
+-fn supervise(s: &Service, who: &Credentials, given: &Given) -> ! {
++fn supervise(s: &Service, who: &Credentials, given: &Given) {
+     loop {
++        if STOPPING.load(Ordering::SeqCst) {
++            return;
++        }
+         let started = Instant::now();
+         let ended = match running(&s.path) {
+             Some(pid) => wait_for(pid).map(|()| format!("pid {pid}, left by an earlier recovery service, exited")),
+@@ -423,12 +434,64 @@ fn supervise(s: &Service, who: &Credentials, given: &Given) -> ! {
+             Err(e) => format!("{}: {e:#}", s.path),
+         };
+         let _ = skyward_sys::kmsg(&line);
++        if STOPPING.load(Ordering::SeqCst) {
++            return;
++        }
+         if started.elapsed() < RESTART_DELAY {
+             thread::sleep(RESTART_DELAY);
+         }
+     }
+ }
+ 
++/// Remember a program kept running, once, for [`stop_all`].
++fn remember(path: &str) {
++    let list = SUPERVISED.get_or_init(|| Mutex::new(Vec::new()));
++    let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
++    if !list.iter().any(|p| p == path) {
++        list.push(path.to_string());
++    }
++}
++
++/// Stop supervising and end every program still running, last started
++/// first: SIGTERM, then SIGKILL where one does not leave. Used before
++/// unmounting the filesystems they run from when the phone is leaving
++/// recovery.
++pub fn stop_all() -> Result<()> {
++    STOPPING.store(true, Ordering::SeqCst);
++    let paths: Vec<String> = SUPERVISED.get().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
++    for path in paths.iter().rev() {
++        let Some(pid) = running(path) else { continue };
++        let _ = skyward_sys::kmsg(&format!("stopping {path} (pid {pid}) before leaving"));
++        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 {
++            let e = io::Error::last_os_error();
++            if e.raw_os_error() != Some(libc::ESRCH) {
++                let _ = skyward_sys::kmsg(&format!("{path}: {e}"));
++            }
++            continue;
++        }
++        if !gone(path, Duration::from_millis(1500)) {
++            let _ = skyward_sys::kmsg(&format!("{path} (pid {pid}) did not end on SIGTERM; killing it"));
++            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
++            if !gone(path, Duration::from_millis(1000)) {
++                let _ = skyward_sys::kmsg(&format!("{path} (pid {pid}) is still running"));
++            }
++        }
++    }
++    Ok(())
++}
++
++/// Wait until no process runs `path`, up to `timeout`.
++fn gone(path: &str, timeout: Duration) -> bool {
++    let until = Instant::now() + timeout;
++    while Instant::now() < until {
++        if running(path).is_none() {
++            return true;
++        }
++        thread::sleep(Duration::from_millis(20));
++    }
++    running(path).is_none()
++}
++
+ /// Start the program and wait for it to end.
+ fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
+     let handed = given.make()?;
+diff --git a/crates/skyward/src/ui.rs b/crates/skyward/src/ui.rs
+index de19627..d75b297 100644
+--- a/crates/skyward/src/ui.rs
++++ b/crates/skyward/src/ui.rs
+@@ -106,15 +106,17 @@ impl Backlight {
+             .or(dirs.first())
+             .ok_or_else(|| anyhow!("no backlight device"))?
+             .clone();
+-        let read = |name: &str| -> Result<u32> {
++        let read = |name: &str| -> Result<i64> {
+             fs::read_to_string(dir.join(name))
+                 .with_context(|| format!("read {}/{name}", dir.display()))?
+                 .trim()
+                 .parse()
+                 .with_context(|| format!("parse {name}"))
+         };
+-        let top = normal_max(read("max_brightness")?)?;
+-        let level = read("brightness")?;
++        let top = normal_max(read("max_brightness")?.max(0) as u32)?;
++        // Honor leaves brightness as -1 until the first write; treat that
++        // as dark so the first frame sets it.
++        let level = read("brightness")?.clamp(0, i64::from(top)) as u32;
+         Ok(Backlight { path: dir.join("brightness"), top, level })
+     }
+ 
+@@ -171,10 +173,11 @@ fn normal_max(max: u32) -> Result<u32> {
+         let cell: [u8; 4] = bytes.as_slice().try_into().map_err(|_| anyhow!("{} is not one cell", path.display()))?;
+         Ok(u32::from_be_bytes(cell))
+     };
+-    let (normal, full) = NORMAL_MAX
+-        .iter()
+-        .find(|(normal, _)| node.join(normal).exists())
+-        .with_context(|| format!("panel {name} gives its normal maximum as none of {NORMAL_MAX:?}"))?;
++    let Some((normal, full)) = NORMAL_MAX.iter().find(|(normal, _)| node.join(normal).exists()) else {
++        // Non-Xiaomi QCOM panels expose their normal range directly as the
++        // backlight's max_brightness.
++        return Ok(max);
++    };
+     let (normal, full) = (cell(normal)?, cell(full)?);
+     ensure!(normal > 0 && normal <= full, "panel {name}: normal maximum {normal} out of {full}");
+     Ok((f64::from(max) * f64::from(normal) / f64::from(full)).round() as u32)
+@@ -1489,7 +1492,7 @@ impl<'a> Pages<'a> {
+             missing.push(Missing::Settings);
+         }
+         // A locale that does not read as one names no language.
+-        let locale = request.locale.as_deref().or(info.locale.as_deref());
++        let locale = request.locale.as_deref().or(cfg.device.default_locale.as_deref()).or(info.locale.as_deref());
+         let named = match locale.map(Lang::for_locale).transpose() {
+             Ok(named) => named,
+             Err(e) => {
+@@ -1810,7 +1813,7 @@ impl<'a> Pages<'a> {
+         let now = monotonic_ms();
+         if self.leave_at.is_some_and(|at| now >= at) {
+             self.leave_at = None;
+-            power(self.leave)?;
++            self.reboot_cleanly(self.leave, now)?;
+         }
+         if !self.touch_known && self.started.elapsed() >= TOUCH_WAIT {
+             self.touch_known = true;
+@@ -2112,6 +2115,91 @@ impl<'a> Pages<'a> {
+             && usb_link()? != UsbLink::Connected)
+     }
+ 
++    /// Leave recovery cleanly: keep the files the pages own on /metadata,
++    /// stop file transfer, the terminal and the phone's own programs, close
++    /// /data and its device-mapper device, unmount the firmware view and
++    /// the slot's partitions, and unmount /metadata last; flush everything
++    /// to storage before asking init to restart. Failures are written to
++    /// the kernel log and do not stop the restart: init's shutdown sequence
++    /// tries once more with every service stopped.
++    fn reboot_cleanly(&mut self, target: Target, now: u64) -> Result<()> {
++        let lang = self.app.state.lang;
++        // Settings and networks live on /metadata; write any pending change
++        // while it is still mounted.
++        let settings_shown = self.app.settings();
++        if let Some(due) = self.keeper.flush(settings_shown, now) {
++            match settings::write(&due) {
++                Ok(()) => self.keeper.written(due),
++                Err(e) => {
++                    let _ = skyward_sys::kmsg(&format!("settings were not written before leaving: {e:#}"));
++                    self.keeper.failed();
++                }
++            }
++        }
++        let networks_shown = self.app.state.saved.clone();
++        if let Some(due) = self.networks.flush(networks_shown, now) {
++            match settings::write_networks(&due) {
++                Ok(()) => self.networks.written(due),
++                Err(e) => {
++                    let _ = skyward_sys::kmsg(&format!("networks were not written before leaving: {e:#}"));
++                    self.networks.failed();
++                }
++            }
++        }
++        // Stop things that can still hold /data or run from the mounted partitions.
++        if let Some(mut transfer) = self.transfer.take() {
++            let _ = transfer.offer(false, lang);
++            if let Err(e) = transfer.stop(false) {
++                let _ = skyward_sys::kmsg(&format!("file transfer did not stop before leaving: {e:#}"));
++            }
++        }
++        if let Some(mut shell) = self.shell.take() {
++            shell.stop();
++        }
++        // Stop WLAN (wpa_supplicant runs from /vendor) before unmounting.
++        drop(self.wlan.take());
++        if let Err(e) = services::stop_all() {
++            let _ = skyward_sys::kmsg(&format!("the phone's programs did not all stop: {e:#}"));
++        }
++        // Close /sdcard and /data cleanly, ending any other program still
++        // holding the data filesystem, then remove dm-default-key's userdata.
++        if let Err(e) = wipe::release_data() {
++            let _ = skyward_sys::kmsg(&format!("the data partition did not close cleanly: {e:#}"));
++        }
++        // Unmount what Skyward mounted below /vendor and persist before the partitions.
++        for at in ["/firmware", "/vendor/firmware_mnt", "/mnt/vendor/persist"] {
++            let path = Path::new(at);
++            if mount::is_mount_point(path).unwrap_or(false)
++                && let Err(e) = mount::umount(path)
++            {
++                let _ = skyward_sys::kmsg(&format!("{at} did not unmount: {e:#}"));
++            }
++        }
++        // Unmount the slot's logical partitions in reverse mount order, best
++        // effort: a process owned by init that still runs from one is stopped
++        // by init's shutdown next.
++        let slot = skyward_vab::current_slot().ok().flatten();
++        if let Some(slot) = slot {
++            let mounted = skyward_vab::mounted_partitions(slot).unwrap_or_default();
++            for m in mounted.into_iter().rev() {
++                let base = m.partition.strip_suffix(slot.suffix()).unwrap_or(&m.partition);
++                if let Err(e) = skyward_vab::unmount_one(slot, base) {
++                    let _ = skyward_sys::kmsg(&format!("{} did not unmount: {e:#}", m.mount_point.display()));
++                }
++            }
++        }
++        // /metadata goes last, read-only, after everything that uses it is gone.
++        let metadata = Path::new("/metadata");
++        if mount::is_mount_point(metadata).unwrap_or(false) {
++            let _ = skyward_vab::metadata_writable(false);
++            if let Err(e) = mount::umount(metadata) {
++                let _ = skyward_sys::kmsg(&format!("/metadata did not unmount: {e:#}"));
++            }
++        }
++        unsafe { libc::sync() };
++        power(target)
++    }
++
+     /// The request in misc is done with: a restart from here on starts the
+     /// system rather than coming back to what it asked.
+     fn done_with_request(&mut self) -> Result<()> {
+@@ -2203,7 +2291,7 @@ impl Pages<'_> {
+                     if again {
+                         bcb::write(&self.misc, &bcb::Bcb { command: "boot-rescue".into(), args: Vec::new() })?;
+                     }
+-                    power(target)?;
++                    self.reboot_cleanly(target, now)?;
+                 }
+             }
+         }
+@@ -2457,7 +2545,7 @@ impl Pages<'_> {
+                     }
+                     self.switch_asked = false;
+                     self.switched = true;
+-                    power(Target::System)?;
++                    self.reboot_cleanly(Target::System, now)?;
+                 }
+                 systems::Event::Failed(why) => {
+                     skyward_sys::kmsg(&format!("work on the systems failed: {why}"))?;
+@@ -2845,7 +2933,7 @@ impl Pages<'_> {
+             // still kept in misc asked.
+             Effect::Reboot(target) => {
+                 self.done_with_request()?;
+-                power(target)?
++                self.reboot_cleanly(target, now)?
+             }
+             Effect::Dismiss => self.done_with_request()?,
+             Effect::FactoryReset { keep, systems } => self.reset(keep, systems, now)?,
+diff --git a/crates/skyward/src/wipe.rs b/crates/skyward/src/wipe.rs
+index 91c2c46..d04c92c 100644
+--- a/crates/skyward/src/wipe.rs
++++ b/crates/skyward/src/wipe.rs
+@@ -194,7 +194,7 @@ pub fn factory_reset(reformat: Option<String>) -> Result<Plan, Stop> {
+             return Ok(Err(Refusal::Update(hold)));
+         }
+         let data = first(DATA)?;
+-        if !skyward_crypto::encryption::made_afresh(&data) && reformat.is_none() {
++        if !skyward_crypto::encryption::made_afresh(&data) && reformat.is_none() && !device_wipe().data_rebuilt {
+             return Ok(Err(Refusal::NotRebuilt));
+         }
+         Ok(Ok(Plan { data, cache: cache()?, metadata: first(METADATA)?, reformat }))
+@@ -206,6 +206,12 @@ pub fn factory_reset(reformat: Option<String>) -> Result<Plan, Stop> {
+     }
+ }
+ 
++/// What the phone's configuration says of erasing; a phone that names no
++/// configuration answers as it always has.
++fn device_wipe() -> skyward_config::Wipe {
++    skyward_config::DeviceConfig::load(Path::new("/").join(skyward_config::ramdisk::CONFIG)).map(|c| c.wipe).unwrap_or_default()
++}
++
+ /// The update that keeps the data partition from being erased, if one does,
+ /// as /metadata tells it: mounted already, or mounted read-only to tell. A
+ /// /metadata that does not mount keeps track of no update to lose, and
+diff --git a/crates/skyward/src/wlan.rs b/crates/skyward/src/wlan.rs
+index f7d2aed..896fd08 100644
+--- a/crates/skyward/src/wlan.rs
++++ b/crates/skyward/src/wlan.rs
+@@ -827,6 +827,24 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
+         .with_context(|| format!("write {}", settings.display()))?;
+     fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).with_context(|| format!("open {} to the supplicant", settings.display()))?;
+     let socket = sockets.join(&cfg.interface);
++    // Honor's wpa_supplicant checks and creates
++    // /data/vendor/wifi/wpa/wpa_supplicant.conf on startup even when given -c.
++    // While /data is not mounted yet, prepare that directory in the ramdisk's
++    // tmpfs /data; once the real /data partition is mounted, leave it untouched.
++    if !skyward_block::mount::is_mount_point(Path::new("/data")).unwrap_or(false) {
++        let vendor = Path::new("/data/vendor");
++        let wifi = vendor.join("wifi");
++        let wpa = wifi.join("wpa");
++        fs::create_dir_all(&wpa).with_context(|| format!("make {}", wpa.display()))?;
++        fs::set_permissions(vendor, fs::Permissions::from_mode(0o755))
++            .with_context(|| format!("open {} to the supplicant", vendor.display()))?;
++        for dir in [&wifi, &wpa] {
++            std::os::unix::fs::chown(dir, Some(WIFI), Some(WIFI))
++                .with_context(|| format!("give {} to the supplicant", dir.display()))?;
++            fs::set_permissions(dir, fs::Permissions::from_mode(0o770))
++                .with_context(|| format!("keep {} to the supplicant", dir.display()))?;
++        }
++    }
+     // One an earlier run left would answer nothing.
+     if socket.exists() {
+         fs::remove_file(&socket).with_context(|| format!("take away {}", socket.display()))?;
+diff --git a/devices/hnaap.toml b/devices/hnaap.toml
+new file mode 100644
+index 0000000..3387208
+--- /dev/null
++++ b/devices/hnaap.toml
+@@ -0,0 +1,149 @@
++# Skyward Recovery — 荣耀 WIN (AAP-AN00 / 原厂代号 HNAAP)
++#
++# Platform: SM8850 "canoe", Android 16 / SDK 36, MagicOS 10.0
++# Kernel in boot (GKI 6.12.38), recovery 64 MiB ramdisk-only,
++# vendor_boot carries DTB + vendor ramdisk / modules / bootconfig.
++#
++# Facts below come from work/honor/ dumps, work/twrp/stock-analysis.md and
++# the stock partitions extracted under work/skyward-port/stock-full/.
++
++[device]
++codename = "AAP-AN00"
++brand = "HONOR"
++model = "荣耀 WIN"
++ab = true
++soc = { hans = "第五代骁龙®8至尊版移动平台", hant = "Snapdragon® 8 Elite Gen 5 行動平台", en = "Snapdragon® 8 Elite Gen 5 Mobile Platform" }
++# Read dynamically from product_h/etc/prop/local.prop (e.g. "AAP-LGRP1-CHN 10.0.0.175")
++# combined with system/magic/base/prop/local.prop ("MagicOS_10.0.0") -> "MagicOS 10.0.0.175".
++os_version_prop = "ro.comp.hl.product_base_version"
++# Honor's build.prop declares en-US even on the Chinese product; the stock
++# recovery defaults to zh-Hans-CN. Android's recovery request still wins
++# when it carries --locale=...
++default_locale = "zh-Hans-CN"
++
++[display]
++# wm size / wm density / dumpsys display (TopLeft/TopRight roundedCorners=140).
++width = 1272
++height = 2800
++density = 560
++diagonal = 6.83
++corner_radius = 140
++
++[modules]
++# vendor_dlkm and vendor_boot both carry the Honor modules; stock recovery's
++# first-stage init already loads modules.load.recovery (msm_drm, thp,
++# spi-msm-geni, ufs-honor, USB, ...), so these are only a safety net.
++# Already-loaded modules are treated as loaded (EEXIST).
++sources = ["vendor_boot", "vendor_dlkm", "vendor", "system_dlkm"]
++load = ["spi-msm-geni", "thp"]
++
++# Touch: Honor THP (thp.ko + /odm/etc/firmware/ts + aptouch_daemon).
++# aptouch_daemon.rc is in the stock vendor ramdisk and started by the stock
++# recovery init; no extra sysfs write is known to be needed (unlike Xiaomi's
++# touch layer). If touch is dead, check that stock init ran aptouch and that
++# /odm is mounted, then add an [[service]] for /vendor/bin/aptouch_daemon.
++
++[firmware]
++# modem holds the main firmware images; the phone's fstab mounts it at
++# /vendor/firmware_mnt and Skyward also shows it at /firmware.
++# NOTE: vendor fstab has TWO modem entries (vfat first, erofs second) and
++# the phone's modem is erofs; patched fstab::mount to try every entry
++# (patches/02-fstab-try-all-entries.patch).
++partition = "modem"
++
++[partitions]
++# The phone's own fstab mounts persist at /mnt/vendor/persist.
++mounted = ["persist"]
++
++# Honor's AIDL KeyMint chain (onekeymint-service-qti + gatekeeper-rust)
++# needs vendor.gatekeeper.is_security_level_spu=0 at runtime, as its stock
++# recovery glue sets it. Skyward reads vendor build.prop into its script
++# model but does not set live properties, so set it with Skyward's own
++# resetprop command (symlinked into /system/bin by skyward-pack).
++[[service]]
++path = "/system/bin/resetprop"
++args = ["vendor.gatekeeper.is_security_level_spu", "0"]
++oneshot = true
++
++# Skyward's automatic key-service discovery starts qseecomd, hlosminkdaemon,
++# onekeymint, gatekeeper and boot-service, but not teecd. Honor's stock
++# recovery chain also runs teecd; keep it up as well. (minkipcbinder is a
++# lazy AIDL service and not linked by onekeymint; add it only if keymint
++# fails without it.)
++[[service]]
++path = "/vendor/bin/teecd"
++args = ["-h"]
++user = "root"
++groups = ["root", "readproc"]
++
++# Hand the CPU clusters from the boot-time performance governor to WALT and
++# let idle CPUs power down, avoiding gradual heating while sitting in recovery.
++[[service]]
++path = "/vendor/bin/sh"
++args = ["/vendor/bin/init.kernel.post_boot.sh"]
++libraries = ["/system/lib64", "/vendor/lib64"]
++oneshot = true
++user = "root"
++groups = ["root", "system", "wakelock", "graphics"]
++
++# Candidate extra libraries if the vendor key programs cannot find theirs in
++# the stock recovery's library folder:
++# [libraries]
++# paths = ["/vendor/lib64/hw/libqtigatekeeper.so"]
++
++# qcom-hv-haptics (qcom,hv-haptics on PMIH010X). OrangeFox's recovery drives
++# this motor through the force-feedback FF_CONSTANT effect with gain full
++# and level 0x5fff; its sampled custom-waveform path leaves the motor still.
++# The strengths span that partial drive to the full one.
++[haptics]
++resonance = "/sys/class/qcom-haptics/lra_frequency_hz"
++constant = true
++strength = { lightest = 0.5, strongest = 1.0 }
++
++# WLAN: qca_cld3_peach_v2 (confirmed via live lsmod on AAP-AN00).
++# cfg80211 depends on rfkill from system_dlkm; WCNSS_qcom_cfg.ini lives under
++# /vendor/etc/wifi/peach_v2/ and wlan_mac.bin is optional (absent on this unit).
++[wlan]
++modules = ["rfkill", "qca_cld3_peach_v2"]
++writes = [{ path = "/sys/kernel/cnss/fs_ready", value = "1" }]
++firmware = [
++    { name = "wlan/qca_cld/peach_v2/WCNSS_qcom_cfg.ini", path = "/vendor/etc/wifi/peach_v2/WCNSS_qcom_cfg.ini" },
++    { name = "wlan/qca_cld/peach_v2/wlan_mac.bin", path = "/mnt/vendor/persist/peach_v2/wlan_mac.bin", optional = true },
++]
++interface = "wlan0"
++supplicant = "/vendor/bin/hw/wpa_supplicant"
++libraries = ["/system/lib64", "/vendor/lib64"]
++service = "android.hardware.wifi.supplicant.ISupplicant/default"
++probe = "http://connect.rom.miui.com/generate_204"
++
++# Backup/wipes (verified against /dev/block/by-name and /data/vendor* on AAP-AN00).
++[backup]
++efs = ["modemst1", "modemst2", "fsg", "fsc", "persist"]
++data_skipped = [
++    "vendor/tzstorage",
++    "vendor/qtee",
++    "vendor/sec_storage_data",
++    "vendor/sec_storage_data_users",
++    "vendor_de/*/fpdata",
++    "vendor_de/*/facedata",
++]
++
++[wipe]
++logs = [
++    "/data/log",
++    "/data/vendor/log",
++    "/data/vendor/ramdump",
++    "/data/vendor/ssrdump",
++    "/data/vendor/tombstones",
++]
++# Honor's /vendor/etc/fstab.qcom does not call /data formattable, but its
++# stock factory_reset discards and zeroes the partition the same way and the
++# system makes it afresh on the next start. Let Skyward's reset do the same.
++data_rebuilt = true
++
++# The stock build Skyward is built on. Omit for local builds using
++# --stock; add when an HTTPS full-package URL + recovery SHA-256 are known:
++# [stock]
++# version = "10.0.0.175(C00E170R401P1)"
++# package = "https://.../<name>.zip"
++# recovery = "6f8923f0a14daa9e0b666e7a3e320e17ae543727028b9b45a921c5d2a50a319c"
